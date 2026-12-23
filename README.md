@@ -42,3 +42,24 @@ GitHub Actions publishes these artifacts:
 - `capturenest-ios-unsigned-ipa`: an unsigned IPA. Use Sideloadly to sign it with your Apple ID before installing it on a test device.
 
 No Apple signing certificates or secrets are stored in this repository.
+
+## TestFlight
+
+The `TestFlight` workflow builds a signed App Store IPA and uploads it to TestFlight on every push to `main`, or on demand from the Actions tab. Until its secrets exist, it skips without failing.
+
+One-time setup:
+
+1. In App Store Connect, open **Users and Access → Integrations → App Store Connect API** and generate a **Team Key** with the **Admin** role. Admin is needed because the workflow creates certificates and provisioning profiles. Note the **Key ID** and the **Issuer ID**, and download the `AuthKey_XXXX.p8` file.
+2. In this GitHub repository, open **Settings → Secrets and variables → Actions** and add these repository secrets:
+   - `ASC_KEY_ID`: the Key ID
+   - `ASC_ISSUER_ID`: the Issuer ID
+   - `ASC_KEY_P8`: the full text of the `.p8` file
+   - `APPLE_TEAM_ID`: the Team ID shown under **Membership details** at developer.apple.com
+3. Run the workflow once from **Actions → TestFlight → Run workflow**. It registers the `com.thatsbikublab.capturenest` and `com.thatsbikublab.capturenest.broadcast` App IDs, then stops and asks for the app record.
+4. In App Store Connect, open **Apps → + → New App** and choose that bundle ID. Then run the workflow again.
+
+Each run creates its own Apple Distribution certificate and the App Store profiles for the app and the broadcast extension, signs and uploads the build, and deletes the signing files from the runner.
+- On its next run, the workflow revokes the certificate the previous run created; it never touches other certificates.
+- The certificate's id, which is not secret, is kept on the `testflight-signing-state` branch so the next run knows which one to revoke.
+- The build number is derived from the workflow run number, so every upload is higher than the last.
+- If the bundle ID is unavailable to your team, set a repository variable `IOS_BUNDLE_ID` to a different one.

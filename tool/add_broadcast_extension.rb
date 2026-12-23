@@ -11,20 +11,25 @@ FileUtils.mkdir_p(File.join(root, 'ios', name))
 %w[SampleHandler.swift Info.plist].each do |file|
   FileUtils.cp(File.join(root, 'ios_broadcast', file), File.join(root, 'ios', name, file))
 end
+# App Store Connect requires the extension's version and build number to match the app's,
+# so take both from the values `flutter build --build-name/--build-number` writes.
+File.write(File.join(root, 'ios', name, 'Broadcast.xcconfig'), <<~XCCONFIG)
+  #include? "../Flutter/Generated.xcconfig"
+  MARKETING_VERSION = $(FLUTTER_BUILD_NAME)
+  CURRENT_PROJECT_VERSION = $(FLUTTER_BUILD_NUMBER)
+XCCONFIG
 
 project = Xcodeproj::Project.open(project_path)
 exit 0 if project.targets.any? { |target| target.name == name }
 
-version_line = File.read(File.join(root, 'pubspec.yaml'))[/^version:\s*(\S+)/, 1] || '1.0.0+1'
-marketing_version, build_number = version_line.split('+')
-build_number ||= '1'
-
 app = project.targets.find { |target| target.name == 'Runner' }
+app_bundle_id = app.build_configurations.find { |config| config.name == 'Release' }.build_settings['PRODUCT_BUNDLE_IDENTIFIER']
 extension = project.new_target(:app_extension, name, :ios, '15.0', nil, :swift)
 
 group = project.main_group.new_group(name, name)
 extension.add_file_references([group.new_reference('SampleHandler.swift')])
 group.new_reference('Info.plist')
+xcconfig = group.new_reference('Broadcast.xcconfig')
 extension.add_system_framework('ReplayKit')
 
 release = extension.build_configurations.find { |config| config.name == 'Release' }
@@ -34,13 +39,13 @@ unless extension.build_configurations.any? { |config| config.name == 'Profile' }
 end
 
 extension.build_configurations.each do |config|
+  config.base_configuration_reference = xcconfig
   settings = config.build_settings
-  settings['PRODUCT_BUNDLE_IDENTIFIER'] = 'com.thatsbikublab.capturenest.broadcast'
+  # CaptureNestRecorderPlugin opens the broadcast picker for "<app bundle id>.broadcast".
+  settings['PRODUCT_BUNDLE_IDENTIFIER'] = "#{app_bundle_id}.broadcast"
   settings['PRODUCT_NAME'] = '$(TARGET_NAME)'
   settings['INFOPLIST_FILE'] = "#{name}/Info.plist"
   settings['GENERATE_INFOPLIST_FILE'] = 'NO'
-  settings['MARKETING_VERSION'] = marketing_version
-  settings['CURRENT_PROJECT_VERSION'] = build_number
   settings['SWIFT_VERSION'] = '5.0'
   settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
   settings['TARGETED_DEVICE_FAMILY'] = '1,2'

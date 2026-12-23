@@ -34,10 +34,20 @@ if [[ "$platforms" == *"ios"* ]]; then
     /usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription 'CaptureNest uses the front camera only when you enable picture-in-picture.'" "$plist"
   /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'CaptureNest needs permission to save your selected recordings to Photos.'" "$plist" 2>/dev/null || \
     /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryAddUsageDescription 'CaptureNest needs permission to save your selected recordings to Photos.'" "$plist"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string CaptureNest" "$plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName CaptureNest" "$plist"
+  # CaptureNest only uses Apple's built-in encryption, so App Store Connect can skip the export-compliance question.
+  /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Set :ITSAppUsesNonExemptEncryption false" "$plist"
   sed -i.bak 's/# platform :ios, .*/platform :ios, '\''15.0'\''/' ios/Podfile
   rm -f ios/Podfile.bak
   sed -E -i.bak 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+/IPHONEOS_DEPLOYMENT_TARGET = 15.0/g' ios/Runner.xcodeproj/project.pbxproj
   rm -f ios/Runner.xcodeproj/project.pbxproj.bak
+  # IOS_BUNDLE_ID lets the App Store build use a different bundle ID if this one is taken.
+  if [[ -n "${IOS_BUNDLE_ID:-}" ]]; then
+    sed -i.bak "s/PRODUCT_BUNDLE_IDENTIFIER = com.thatsbikublab.capturenest;/PRODUCT_BUNDLE_IDENTIFIER = ${IOS_BUNDLE_ID};/" ios/Runner.xcodeproj/project.pbxproj
+    rm -f ios/Runner.xcodeproj/project.pbxproj.bak
+  fi
   # Whole-screen recording on iPhone needs a ReplayKit broadcast upload extension.
   ruby tool/add_broadcast_extension.rb
 fi

@@ -1,0 +1,198 @@
+name: TestFlight
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  # Writes only the id of the CI signing certificate to the testflight-signing-state branch,
+  # so the next run can revoke it. No keys or certificates are ever committed.
+  contents: write
+
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+jobs:
+  secrets:
+    name: Check App Store Connect secrets
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          missing=""
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 APPLE_TEAM_ID; do
+            [[ -n "${!name}" ]] || missing="$missing $name"
+          done
+          if [[ -n "$missing" ]]; then
+            echo "::notice title=TestFlight upload skipped::Add these repository secrets to turn on TestFlight uploads:$missing"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  upload:
+    name: Build and upload to TestFlight
+    needs: secrets
+    if: needs.secrets.outputs.ready == 'true'
+    runs-on: macos-latest
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'com.thatsbikublab.capturenest' }}
+      APP_PROFILE: CaptureNest App Store
+      EXTENSION_PROFILE: CaptureNest Broadcast App Store
+      STATE_BRANCH: testflight-signing-state
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Xcode project tools
+        run: gem list -i xcodeproj || sudo gem install xcodeproj
+
+      - name: Create iOS runner
+        run: bash tool/bootstrap_platforms.sh ios
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Connect to App Store Connect
+        run: |
+          key_dir="$HOME/.appstoreconnect/private_keys"
+          key_path="$key_dir/AuthKey_${ASC_KEY_ID}.p8"
+          mkdir -p "$key_dir"
+          key=$(printf '%s' "$ASC_KEY_P8" | tr -d '\r')
+          if [[ "$key" != *"BEGIN PRIVATE KEY"* ]]; then
+            # Accept the key body pasted without its BEGIN/END lines.
+            key=$(printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----' "$(printf '%s' "$key" | tr -d ' \n' | fold -w 64)")
+          fi
+          (umask 077 && printf '%s\n' "$key" > "$key_path")
+          signing_dir="$RUNNER_TEMP/signing"
+          mkdir -p "$signing_dir"
+          {
+            echo "ASC_KEY_PATH=$key_path"
+            echo "SIGNING_DIR=$signing_dir"
+            echo "EXTENSION_BUNDLE_ID=${IOS_BUNDLE_ID}.broadcast"
+          } >> "$GITHUB_ENV"
+          # Registers both App IDs if needed and stops with instructions if the app record is missing.
+          ruby tool/app_store_connect.rb ensure-app "$IOS_BUNDLE_ID" "${IOS_BUNDLE_ID}.broadcast"
+
+      - name: Create a fresh signing certificate
+        run: |
+          # Each run makes its own Apple Distribution certificate and revokes the one the previous
+          # run made, so no signing key has to be stored anywhere. Other certificates are untouched.
+          if git fetch --depth=1 origin "$STATE_BRANCH" 2>/dev/null; then
+            previous=$(git show FETCH_HEAD:certificate-ids.txt 2>/dev/null || true)
+            if [[ -n "$previous" ]]; then
+              # shellcheck disable=SC2086 # one certificate id per line, split on purpose
+              ruby tool/app_store_connect.rb revoke-certificates $previous
+            fi
+          fi
+          /usr/bin/openssl req -new -newkey rsa:2048 -nodes \
+            -keyout "$SIGNING_DIR/distribution.key" -out "$SIGNING_DIR/distribution.csr" -subj "/CN=CaptureNest CI/C=US"
+          ruby tool/app_store_connect.rb create-certificate \
+            "$SIGNING_DIR/distribution.csr" "$SIGNING_DIR/distribution.cer" "$SIGNING_DIR/certificate-ids.txt"
+          # Record the new id straight away so the next run revokes it even if this run fails later.
+          blob=$(git hash-object -w "$SIGNING_DIR/certificate-ids.txt")
+          tree=$(printf '100644 blob %s\tcertificate-ids.txt\n' "$blob" | git mktree)
+          commit=$(GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            GIT_COMMITTER_NAME="github-actions[bot]" GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            git commit-tree "$tree" -m "TestFlight CI signing certificate id")
+          git push --force origin "$commit:refs/heads/$STATE_BRANCH"
+          echo "CERTIFICATE_ID=$(cat "$SIGNING_DIR/certificate-ids.txt")" >> "$GITHUB_ENV"
+
+      - name: Install certificate and provisioning profiles
+        run: |
+          keychain="$RUNNER_TEMP/capturenest-signing.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          p12_password=$(openssl rand -hex 24)
+          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+          # macOS's bundled LibreSSL writes a .p12 that the keychain can import.
+          /usr/bin/openssl x509 -inform DER -in "$SIGNING_DIR/distribution.cer" -out "$SIGNING_DIR/distribution.pem"
+          /usr/bin/openssl pkcs12 -export -inkey "$SIGNING_DIR/distribution.key" -in "$SIGNING_DIR/distribution.pem" \
+            -out "$SIGNING_DIR/distribution.p12" -passout "pass:$p12_password"
+          curl -fsSL -o "$SIGNING_DIR/AppleWWDRCAG3.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
+
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$SIGNING_DIR/AppleWWDRCAG3.cer" -k "$keychain"
+          security import "$SIGNING_DIR/distribution.p12" -k "$keychain" -P "$p12_password" -A -t cert -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          # shellcheck disable=SC2046 # keep the existing keychains in the search list
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$keychain"
+
+          ruby tool/app_store_connect.rb create-profile "$APP_PROFILE" "$IOS_BUNDLE_ID" "$CERTIFICATE_ID" "$SIGNING_DIR/app.mobileprovision"
+          ruby tool/app_store_connect.rb create-profile "$EXTENSION_PROFILE" "$EXTENSION_BUNDLE_ID" "$CERTIFICATE_ID" "$SIGNING_DIR/extension.mobileprovision"
+          # Xcode 16 and later read profiles from UserData; older versions from MobileDevice.
+          for dir in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+            mkdir -p "$dir"
+            for profile in app extension; do
+              security cms -D -i "$SIGNING_DIR/$profile.mobileprovision" > "$SIGNING_DIR/$profile.plist"
+              uuid=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$SIGNING_DIR/$profile.plist")
+              cp "$SIGNING_DIR/$profile.mobileprovision" "$dir/$uuid.mobileprovision"
+            done
+          done
+
+          ruby tool/configure_ios_signing.rb "$APPLE_TEAM_ID" "$APP_PROFILE" "$EXTENSION_PROFILE"
+          cat > "$SIGNING_DIR/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>export</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${IOS_BUNDLE_ID}</key><string>${APP_PROFILE}</string>
+              <key>${EXTENSION_BUNDLE_ID}</key><string>${EXTENSION_PROFILE}</string>
+            </dict>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$SIGNING_DIR/ExportOptions.plist"
+
+      - name: Build signed IPA
+        run: |
+          # TestFlight needs a higher build number for every upload; re-runs get their own number too.
+          build_number=$(( GITHUB_RUN_NUMBER * 10 + GITHUB_RUN_ATTEMPT ))
+          echo "BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
+          flutter build ipa --release --build-number="$build_number" \
+            --export-options-plist="$SIGNING_DIR/ExportOptions.plist"
+
+      - name: Upload to TestFlight
+        run: |
+          ipa=$(find build/ios/ipa -name '*.ipa' | head -n 1)
+          xcrun altool --upload-app --type ios --file "$ipa" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+          version=$(grep '^version:' pubspec.yaml | sed -E 's/version: *([^+]+).*/\1/')
+          message="Version $version (build $BUILD_NUMBER) was uploaded. It shows up in the TestFlight app after Apple finishes processing it, usually within 5 to 30 minutes."
+          echo "::notice title=Uploaded to TestFlight::$message"
+          echo "### Uploaded to TestFlight" >> "$GITHUB_STEP_SUMMARY"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove signing files
+        if: always()
+        run: |
+          [[ -n "${KEYCHAIN:-}" ]] && security delete-keychain "$KEYCHAIN" || true
+          rm -rf "${SIGNING_DIR:-/nonexistent}" "$HOME/.appstoreconnect/private_keys"

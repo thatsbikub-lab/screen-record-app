@@ -89,7 +89,7 @@ jobs:
             echo "EXTENSION_BUNDLE_ID=${IOS_BUNDLE_ID}.broadcast"
           } >> "$GITHUB_ENV"
           # Registers both App IDs if needed and stops with instructions if the app record is missing.
-          ruby tool/app_store_connect.rb ensure-app "$IOS_BUNDLE_ID" "${IOS_BUNDLE_ID}.broadcast"
+          ASC_KEY_PATH="$key_path" ruby tool/app_store_connect.rb ensure-app "$IOS_BUNDLE_ID" "${IOS_BUNDLE_ID}.broadcast"
 
       - name: Create a fresh signing certificate
         run: |

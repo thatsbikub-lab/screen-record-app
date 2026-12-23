@@ -81,6 +81,8 @@ jobs:
             key=$(printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----' "$(printf '%s' "$key" | tr -d ' \n' | fold -w 64)")
           fi
           (umask 077 && printf '%s\n' "$key" > "$key_path")
+          # GITHUB_ENV only reaches later steps, so this step needs its own copy.
+          export ASC_KEY_PATH="$key_path"
           signing_dir="$RUNNER_TEMP/signing"
           mkdir -p "$signing_dir"
           {

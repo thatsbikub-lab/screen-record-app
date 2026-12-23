@@ -28,7 +28,8 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
       - name: Static analysis
-        run: flutter analyze lib packages
+        # Deprecation notices from new Flutter releases are "info" level; real warnings and errors still fail.
+        run: flutter analyze --no-fatal-infos lib packages
       - name: Build unsigned APK
         run: flutter build apk --release
       - name: Build unsigned Play bundle
